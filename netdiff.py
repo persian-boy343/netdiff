@@ -1,133 +1,139 @@
-import os
-import json
-import socket
-import subprocess
-from datetime import datetime
+import json, os, re, socket, subprocess, sys
+from datetime import datetime, timezone
 
-SCAN_FILE = os.path.expanduser("~/netdiff/last_scan.json")
+BASE = os.path.dirname(os.path.abspath(__file__))
+BASELINE_FILE = os.path.join(BASE, "last_scan.json")
+PORTS = [22, 80, 443, 445, 3389, 8080]
 
 def get_local_subnet():
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        local_ip = s.getsockname()[0]
-        s.close()
-        parts = local_ip.split('.')
-        return f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
+        out = subprocess.check_output(["ip", "-o", "-4", "addr", "show", "scope", "global"], text=True, timeout=5)
+        for line in out.strip().splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                cidr = parts[parts.index("inet") + 1]
+                ip_str, prefix = cidr.split("/")
+                octets = [int(x) for x in ip_str.split(".")]
+                if prefix == "24":
+                    return f"{octets[0]}.{octets[1]}.{octets[2]}.0/24"
+                return cidr
     except Exception:
-        return "192.168.1.0/24"
+        pass
+    return "172.18.0.0/24"
+
+def get_neighbors():
+    hosts = {}
+    try:
+        out = subprocess.check_output(["ip", "neigh", "show"], text=True, timeout=5)
+        for line in out.splitlines():
+            m_ip = re.search(r"^(\d+\.\d+\.\d+\.\d+)", line.strip())
+            if not m_ip:
+                continue
+            ip = m_ip.group(1)
+            m_mac = re.search(r"lladdr\s+([0-9a-fA-F:]{17})", line)
+            mac = m_mac.group(1).lower() if m_mac else "unknown"
+            hosts[ip] = {"ip": ip, "mac": mac, "open_ports": []}
+    except Exception:
+        pass
+    return hosts
+
+def ping_sweep_24(subnet):
+    m = re.match(r"^(\d+\.\d+\.\d+)\.0/24$", subnet)
+    if not m:
+        return []
+    prefix = m.group(1)
+    alive = []
+    for i in range(1, 255):
+        target = f"{prefix}.{i}"
+        try:
+            res = subprocess.run(["ping", "-c", "1", "-W", "1", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            if res.returncode == 0:
+                alive.append(target)
+        except Exception:
+            pass
+    return alive
+
+def scan_ports_socket(ip, ports=PORTS, timeout=0.4):
+    open_ports = []
+    for port in ports:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            if s.connect_ex((ip, port)) == 0:
+                open_ports.append(port)
+    return open_ports
 
 def scan_network():
     subnet = get_local_subnet()
-    print(f"[*] Scanning network {subnet}...")
-    devices = {}
-    nmap_cmd = f"nmap -p 22,80,443,445,3389,8080 --open -T4 {subnet}"
-    
-    try:
-        result = subprocess.run(nmap_cmd, shell=True, capture_output=True, text=True, timeout=60)
-        output = result.stdout
-        current_ip = None
-        current_mac = "Unknown"
-        open_ports = []
-        
-        for line in output.splitlines():
-            if "Nmap scan report for" in line:
-                if current_ip:
-                    devices[current_ip] = {"mac": current_mac, "ports": open_ports}
-                parts = line.split()
-                current_ip = parts[-1].strip("()")
-                current_mac = "Unknown"
-                open_ports = []
-            elif "MAC Address:" in line:
-                parts = line.split()
-                if len(parts) >= 3:
-                    current_mac = parts[2]
-            elif "/tcp" in line and "open" in line:
-                port = line.split('/')[0]
-                open_ports.append(int(port))
-                
-        if current_ip:
-            devices[current_ip] = {"mac": current_mac, "ports": open_ports}
-    except Exception as e:
-        print(f"[!] Nmap error: {e}. Using ARP table...")
-        arp_out = subprocess.run("arp -a", shell=True, capture_output=True, text=True).stdout
-        for line in arp_out.splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                ip = parts[0].strip("()")
-                mac = parts[1] if ":" in parts[1] or "-" in parts[1] else "Unknown"
-                if ip and ip != "127.0.0.1":
-                    devices[ip] = {"mac": mac, "ports": []}
-                    
-    return devices
+    print(f"[*] Detecting active hosts on {subnet}...")
+    hosts = get_neighbors()
+    if not hosts:
+        for ip in ping_sweep_24(subnet):
+            hosts[ip] = {"ip": ip, "mac": "unknown", "open_ports": []}
+    after = get_neighbors()
+    for ip, info in after.items():
+        if ip in hosts and hosts[ip]["mac"] == "unknown" and info["mac"] != "unknown":
+            hosts[ip]["mac"] = info["mac"]
+    for ip in list(hosts.keys()):
+        hosts[ip]["open_ports"] = scan_ports_socket(ip)
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "subnet": subnet,
+        "hosts": dict(sorted(hosts.items(), key=lambda x: [int(p) for p in x[0].split(".")])),
+    }
 
-def compare_and_print(old_data, new_data):
-    print("\n" + "="*50)
-    print(f" Network Diff Report: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("="*50)
-    
-    old_ips = set(old_data.keys())
-    new_ips = set(new_data.keys())
-    
-    added_ips = new_ips - old_ips
-    removed_ips = old_ips - new_ips
-    common_ips = old_ips & new_ips
-    
-    if added_ips:
-        print("\n\033[92m[+] New Devices Added:\033[0m")
-        for ip in added_ips:
-            print(f"    IP: {ip} | MAC: {new_data[ip]['mac']} | Ports: {new_data[ip]['ports']}")
-            
-    if removed_ips:
-        print("\n\033[91m[-] Devices Offline / Removed:\033[0m")
-        for ip in removed_ips:
-            print(f"    IP: {ip} | MAC: {old_data[ip]['mac']}")
-            
-    print("\n\033[94m[*] Existing Devices Changes:\033[0m")
-    changes_found = False
-    for ip in common_ips:
-        old_ports = set(old_data[ip].get('ports', []))
-        new_ports = set(new_data[ip].get('ports', []))
-        
-        new_ports_added = new_ports - old_ports
-        ports_closed = old_ports - new_ports
-        
-        if new_ports_added or ports_closed:
-            changes_found = True
-            print(f"    IP: {ip} (MAC: {new_data[ip]['mac']})")
-            if new_ports_added:
-                print(f"      \033[92m New Open Ports: {list(new_ports_added)}\033[0m")
-            if ports_closed:
-                print(f"      \033[91m Closed Ports: {list(ports_closed)}\033[0m")
-                
-    if not changes_found and not added_ips and not removed_ips:
-        print("    No changes detected in the network.")
-    print("="*50 + "\n")
+def load_baseline():
+    if not os.path.exists(BASELINE_FILE):
+        return None
+    try:
+        with open(BASELINE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+def save_baseline(data):
+    with open(BASELINE_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+def print_diff(old_data, new_data):
+    old_h = old_data.get("hosts", {})
+    new_h = new_data.get("hosts", {})
+    added = [ip for ip in new_h if ip not in old_h]
+    removed = [ip for ip in old_h if ip not in new_h]
+    changes = []
+    for ip in sorted(set(old_h) & set(new_h), key=lambda x: [int(p) for p in x.split(".")]):
+        op = set(old_h[ip].get("open_ports", []))
+        np = set(new_h[ip].get("open_ports", []))
+        if op != np:
+            changes.append((ip, sorted(np - op), sorted(op - np)))
+    if not added and not removed and not changes:
+        print("[*] No network changes detected since last scan.")
+        return
+    for ip in added:
+        print(f"\033[92m[+] NEW HOST: {ip} (MAC: {new_h[ip][\"mac\"]}) Ports: {new_h[ip][\"open_ports\"]}\033[0m")
+    for ip in removed:
+        print(f"\033[91m[-] OFFLINE HOST: {ip} (MAC: {old_h[ip][\"mac\"]})\033[0m")
+    for ip, opened, closed in changes:
+        if opened:
+            print(f"\033[93m[+] NEW OPEN PORTS on {ip}: {opened}\033[0m")
+        if closed:
+            print(f"\033[93m[-] CLOSED PORTS on {ip}: {closed}\033[0m")
 
 def main():
-    if not os.path.exists(os.path.dirname(SCAN_FILE)):
-        os.makedirs(os.path.dirname(SCAN_FILE), exist_ok=True)
-        
-    old_data = {}
-    if os.path.exists(SCAN_FILE):
-        try:
-            with open(SCAN_FILE, 'r') as f:
-                old_data = json.load(f)
-        except Exception:
-            old_data = {}
-            
     new_data = scan_network()
-    
-    if old_data:
-        compare_and_print(old_data, new_data)
+    old_data = load_baseline()
+    print(f"[+] Found {len(new_data[\"hosts\"])} host(s) on {new_data[\"subnet\"]}:")
+    for ip, info in new_data["hosts"].items():
+        print(f"    IP: {ip} | MAC: {info[\"mac\"]} | Ports: {info[\"open_ports\"]}")
+    if old_data is None:
+        print("[+] First scan completed. Baseline saved.")
     else:
-        print("\n[+] First scan completed. Baseline saved.")
-        for ip, info in new_data.items():
-            print(f"    IP: {ip} | MAC: {info['mac']} | Ports: {info['ports']}")
-            
-    with open(SCAN_FILE, 'w') as f:
-        json.dump(new_data, f, indent=4)
-    print(f"[*] Scan results saved to {SCAN_FILE}.")
+        print_diff(old_data, new_data)
+    save_baseline(new_data)
+    print(f"[*] Scan results saved to {BASELINE_FILE}.")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[!] Scan interrupted.")
+        sys.exit(1)
